@@ -1,251 +1,245 @@
-/*
- * Project: Smart Environmental Monitoring System (EE535 Microproject)
- * Hardware: ESP32, DHT11/22, 5 LEDs, Potentiometer, 3 Buttons
- */
-
+// Smart Environmental Monitor · EE535 · University of Tripoli · Edition 2
+#include <Arduino.h>
 #include <DHT.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <mqtt_client.h>
+#include <esp_sleep.h>
+#include "monitor.h"
+#if __has_include("uot_env_private.h")
+#include "uot_env_private.h"
+#else
+#include "settings.example.h"
+#endif
 
-// ------------------- Pin Definitions [cite: 27-29] -------------------
-#define DHTPIN 23
-#define DHTTYPE DHT22   // Change to DHT22 if needed
-#define POT_PIN 34
-#define LED1_PIN 5      // Green
-#define LED2_PIN 18     // Green
-#define LED3_PIN 19     // Yellow
-#define LED4_PIN 21     // Orange
-#define LED5_PIN 22     // Red
-#define BTN_MODE_PIN 25
-#define BTN_LED_PIN 26
-#define BTN_POWER_PIN 27
+constexpr uint8_t sensorPin = 23, potPin = 34;
+constexpr uint8_t leds[] = {5, 18, 19, 21, 22};
+constexpr uint8_t buttons[] = {25, 26, 27};
+extern const char dashboard[] asm("_binary_dashboard_html_start");
+DHT dht(sensorPin, SENSOR_MODEL);
+WebServer server(80);
+Preferences prefs;
+esp_mqtt_client_handle_t mqtt = nullptr;
+env::Button keys[3];
+env::Sample reading = {0, NAN, NAN};
+env::History history;
+env::Limits limits = {30, 70};
+bool on = true, sampled = false, tempMode = true, relative = true, eco = false;
+bool online = false, storage = false;
+uint32_t lastRead = 0, wifiAttempt = 0;
+int threshold = 20;
 
-// ------------------- Constants & Globals -------------------
-DHT dht(DHTPIN, DHTTYPE);
+env::State state() {
+  return env::classify(on, sampled, reading, limits, millis());
+}
 
-// System States
-bool systemOn = true;         // ON/OFF Command State
-bool isTempMode = true;       // true=Temp, false=Humid [cite: 46]
-bool isThresholdMode = true;  // true=Threshold, false=Absolute [cite: 47]
-bool isEnergySaving = false;  // Power Mode [cite: 50]
+void light(unsigned n) {
+  for (unsigned i = 0; i < 5; ++i) digitalWrite(leds[i], i < n ? HIGH : LOW);
+}
 
-// Measurement Variables
-float temperature = 0.0;
-float humidity = 0.0;
-float currentThreshold = 0.0;
-unsigned long lastSensorRead = 0;
-const long READ_INTERVAL = 2000; // Read sensor every 2 seconds
-
-// Debounce Configuration [cite: 43]
-struct Button {
-  const uint8_t PIN;
-  bool pressed;
-  bool lastState;
-  unsigned long lastDebounceTime;
-};
-const unsigned long DEBOUNCE_DELAY = 50;
-
-Button btnMode = {BTN_MODE_PIN, false, HIGH, 0};
-Button btnLed = {BTN_LED_PIN, false, HIGH, 0};
-Button btnPower = {BTN_POWER_PIN, false, HIGH, 0};
-
-// ------------------- Helper Functions -------------------
-
-// 1. Button Reading with Debounce
-bool readButton(Button &btn) {
-  int reading = digitalRead(btn.PIN);
-  bool pressConfirmed = false;
-
-  if (reading != btn.lastState) {
-    btn.lastDebounceTime = millis();
+void display() {
+  env::State status = state();
+  if (status == env::Fault || status == env::Stale) {
+    light((millis() / 300) % 2 ? 5 : 0);
+  } else if (status < env::Normal) {
+    light(0);
+  } else {
+    light(env::bars(tempMode ? reading.temp : reading.hum, tempMode, relative, threshold));
   }
+}
 
-  if ((millis() - btn.lastDebounceTime) > DEBOUNCE_DELAY) {
-    if (reading == LOW && !btn.pressed) { // INPUT_PULLUP logic
-      btn.pressed = true;
-      pressConfirmed = true;
-    } else if (reading == HIGH && btn.pressed) {
-      btn.pressed = false;
+String pairJSON(env::Sample point) {
+  if (!point.valid()) return "null,null";
+  return String(point.temp, 1) + "," + String(point.hum, 1);
+}
+
+String report(bool includeHistory) {
+  const env::State status = state();
+  String result;
+  result.reserve(includeHistory ? 4300 : 320);
+  result = "{\"status\":\"";
+  result += env::label(status);
+  result += "\",\"sensor\":\"";
+  result += SENSOR_MODEL == DHT11 ? "DHT11" : "DHT22";
+  result += "\",\"values\":[";
+  result += status >= env::Normal ? pairJSON(reading) : String("null,null");
+  result += "],\"limits\":[" + String(limits.temp, 1) + "," + String(limits.hum, 1) + "]";
+  result += ",\"mode\":\"";
+  result += tempMode ? "Temperature" : "Humidity";
+  result += "\",\"display\":\"";
+  result += relative ? "Threshold" : "Absolute";
+  result += "\",\"power\":\"";
+  result += eco ? "Eco" : "Normal";
+  result += "\",\"threshold\":" + String(threshold);
+  result += ",\"uptime\":" + String(millis() / 1000);
+  if (includeHistory) {
+    result += ",\"history\":[";
+    for (unsigned i = 0; i < history.size; ++i) {
+      const env::Sample& s = history.at(i);
+      if (i) result += ',';
+      result += "[" + String(s.ms) + "," + pairJSON(s) + "]";
     }
+    result += ']';
   }
-  btn.lastState = reading;
-  return pressConfirmed;
+  result += '}';
+  return result;
 }
 
-// 2. Set LEDs Helper
-void setLeds(int count) {
-  digitalWrite(LED1_PIN, count >= 1 ? HIGH : LOW);
-  digitalWrite(LED2_PIN, count >= 2 ? HIGH : LOW);
-  digitalWrite(LED3_PIN, count >= 3 ? HIGH : LOW);
-  digitalWrite(LED4_PIN, count >= 4 ? HIGH : LOW);
-  digitalWrite(LED5_PIN, count >= 5 ? HIGH : LOW);
+void announce() {
+  String payload = report(false);
+  Serial.println(payload);
+  if (mqtt && online) {
+    esp_mqtt_client_enqueue(mqtt, MONITOR_TOPIC, payload.c_str(), payload.length(), 0, 0, false);
+  }
 }
 
-void turnOffLeds() {
-  setLeds(0);
-}
-
-// 3. Update BarGraph Logic [cite: 53-65]
-void updateBarGraph() {
-  if (!systemOn) {
-    turnOffLeds();
+void network(bool enable) {
+  if (!MONITOR_SSID[0]) return;
+  if (!enable) {
+    if (mqtt) {
+      esp_mqtt_client_destroy(mqtt);
+      mqtt = nullptr;
+    }
+    server.stop();
+    online = false;
+    WiFi.mode(WIFI_OFF);
     return;
   }
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  wifiAttempt = millis();
+  WiFi.begin(MONITOR_SSID, MONITOR_PASSWORD);
+}
 
-  float value = isTempMode ? temperature : humidity;
-  int ledsToLight = 0;
-
-  if (isThresholdMode) {
-    // --- Threshold Mode ---
-    float diff = value - currentThreshold;
-    // Defining boundaries (You can adjust these values for the report)
-    if (diff < -5.0) ledsToLight = 1;         // Far below
-    else if (diff < -2.0) ledsToLight = 2;    // Below
-    else if (abs(diff) <= 2.0) ledsToLight = 3; // Near (Target)
-    else if (diff > 5.0) ledsToLight = 5;     // Much above
-    else ledsToLight = 4;                     // Above
-  } else {
-    // --- Absolute Mode ---
-    if (isTempMode) {
-      // Temp Range example: 20-40 C
-      if (value < 24) ledsToLight = 1;
-      else if (value < 28) ledsToLight = 2;
-      else if (value < 32) ledsToLight = 3;
-      else if (value < 36) ledsToLight = 4;
-      else ledsToLight = 5;
-    } else {
-      // Humid Range example: 30-80 %
-      if (value < 40) ledsToLight = 1;
-      else if (value < 50) ledsToLight = 2;
-      else if (value < 60) ledsToLight = 3;
-      else if (value < 70) ledsToLight = 4;
-      else ledsToLight = 5;
+void serve() {
+  if (eco || !MONITOR_SSID[0]) return;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (online) server.stop();
+    if (uint32_t(millis() - wifiAttempt) >= 30000) {
+      wifiAttempt = millis();
+      WiFi.reconnect();
+    }
+    online = false;
+    return;
+  }
+  if (!online) {
+    online = true;
+    server.begin();
+    Serial.print("Dashboard http://");
+    Serial.println(WiFi.localIP());
+    if (MONITOR_BROKER[0] && !mqtt) {
+      esp_mqtt_client_config_t cfg = {};
+      cfg.uri = MONITOR_BROKER;
+      mqtt = esp_mqtt_client_init(&cfg);
+      if (!mqtt || esp_mqtt_client_start(mqtt) != ESP_OK) Serial.println("MQTT start failed");
     }
   }
-  setLeds(ledsToLight);
+  server.handleClient();
 }
 
-// 4. Sleep Logic [cite: 66-74]
-void enterLightSleep() {
-  Serial.println(">> ZZZ... Entering Light Sleep for 10 seconds...");
-  Serial.flush(); // Ensure message is sent before sleep
-  
-  turnOffLeds(); // Optional: Save more power by turning off LEDs during sleep
-  
-  // Configure wakeup timer (10 seconds * 1,000,000 microseconds)
-  esp_sleep_enable_timer_wakeup(10 * 1000000);
-  
-  // Enter light sleep
+void sleepOnce() {
+  if (!eco) network(false);
+  light(0);
+  Serial.flush();
+  esp_sleep_enable_timer_wakeup(10000000ULL);
   esp_light_sleep_start();
-  
-  // Code resumes here after wakeup
-  Serial.println(">> WAKE UP! Resuming operation...");
+  sampled = false;
+  if (!eco) network(true);
 }
 
-// 5. Serial Status Report [cite: 90-100]
-void printStatus() {
-  Serial.println("\n===== Smart Environment Monitor =====");
-  Serial.print("Measurement : "); Serial.println(isTempMode ? "TEMP" : "HUMID");
-  Serial.print("LED Mode    : "); Serial.println(isThresholdMode ? "THRESHOLD" : "ABSOLUTE");
-  Serial.print("Power Mode  : "); Serial.println(isEnergySaving ? "ENERGY_SAVING" : "NORMAL");
-  Serial.print("System State: "); Serial.println(systemOn ? "ON" : "OFF");
-  Serial.print("Temperature : "); Serial.print(temperature); Serial.println(" C");
-  Serial.print("Humidity    : "); Serial.print(humidity); Serial.println(" %");
-  Serial.print("Threshold   : "); Serial.println(currentThreshold);
-  Serial.println("=====================================");
+void setEco(bool value) {
+  if (value == eco) return;
+  eco = value;
+  network(!eco);
 }
 
-// ------------------- Main Setup -------------------
+void command(String cmd) {
+  cmd.trim();
+  cmd.toUpperCase();
+  if (!cmd.length()) return;
+  if (cmd == "ON") on = true;
+  else if (cmd == "OFF") { on = false; sampled = false; light(0); }
+  else if (cmd == "MODE TEMP") tempMode = true;
+  else if (cmd == "MODE HUM") tempMode = false;
+  else if (cmd == "LED ABS") relative = false;
+  else if (cmd == "LED REL") relative = true;
+  else if (cmd == "ECO ON") setEco(true);
+  else if (cmd == "ECO OFF") setEco(false);
+  else if (cmd == "SLEEP") sleepOnce();
+  else if (cmd.startsWith("LIMIT ")) {
+    env::Limits next;
+    char extra;
+    if (sscanf(cmd.c_str(), "LIMIT %f %f %c", &next.temp, &next.hum, &extra) != 2 ||
+        !next.valid()) {
+      Serial.println("Expected LIMIT temperature_C humidity_pct");
+      return;
+    }
+    limits = next;
+    if (!storage || prefs.putBytes("limits", &limits, sizeof limits) != sizeof limits)
+      Serial.println("Limits active for this run only");
+  } else if (cmd != "STATUS") {
+    Serial.println("Use ON, OFF, STATUS, MODE TEMP/HUM, LED ABS/REL, LIMIT 30 70, ECO ON/OFF, SLEEP");
+    return;
+  }
+  threshold = env::target(analogRead(potPin), tempMode);
+  announce();
+}
+
+void serialInput() {
+  static char line[64];
+  static size_t used = 0;
+  static bool overflow = false;
+  while (Serial.available()) {
+    const char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      line[used] = 0;
+      if (overflow) Serial.println("Command too long");
+      else if (used) command(String(line));
+      used = 0;
+      overflow = false;
+    } else if (used < sizeof(line)-1) line[used++] = c;
+    else overflow = true;
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+  for (auto pin : leds) pinMode(pin, OUTPUT);
+  for (auto pin : buttons) pinMode(pin, INPUT_PULLUP);
+  pinMode(potPin, INPUT);
   dht.begin();
-
-  pinMode(LED1_PIN, OUTPUT);
-  pinMode(LED2_PIN, OUTPUT);
-  pinMode(LED3_PIN, OUTPUT);
-  pinMode(LED4_PIN, OUTPUT);
-  pinMode(LED5_PIN, OUTPUT);
-
-  pinMode(BTN_MODE_PIN, INPUT_PULLUP);
-  pinMode(BTN_LED_PIN, INPUT_PULLUP);
-  pinMode(BTN_POWER_PIN, INPUT_PULLUP);
-  
-  pinMode(POT_PIN, INPUT);
-
-  Serial.println("System Initialized.");
+  storage = prefs.begin("uot-env", false);
+  env::Limits saved;
+  if (storage && prefs.getBytesLength("limits") == sizeof saved &&
+      prefs.getBytes("limits", &saved, sizeof saved) == sizeof saved && saved.valid())
+    limits = saved;
+  server.on("/", HTTP_GET, []() { server.send_P(200, "text/html; charset=utf-8", dashboard); });
+  server.on("/api/status", HTTP_GET, []() {
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", report(true));
+  });
+  network(true);
+  Serial.println("Environmental monitor 2 | type STATUS");
 }
 
-// ------------------- Main Loop -------------------
 void loop() {
-  // 1. Handle Serial Commands [cite: 75]
-  if (Serial.available() > 0) {
-    String cmd = Serial.readStringUntil('\n');
-    cmd.trim(); 
-    cmd.toUpperCase();
-
-    if (cmd == "ON") systemOn = true;
-    else if (cmd == "OFF") { systemOn = false; turnOffLeds(); }
-    else if (cmd == "MODE TEMP") isTempMode = true;
-    else if (cmd == "MODE HUM") isTempMode = false;
-    else if (cmd == "SLEEP") enterLightSleep();
-    
-    // Force a status print after command
-    if(systemOn) printStatus();
+  serialInput();
+  const uint32_t now = millis();
+  if (keys[0].update(!digitalRead(buttons[0]), now)) tempMode = !tempMode;
+  if (keys[1].update(!digitalRead(buttons[1]), now)) relative = !relative;
+  if (keys[2].update(!digitalRead(buttons[2]), now)) setEco(!eco);
+  threshold = env::target(analogRead(potPin), tempMode);
+  if (on && uint32_t(now - lastRead) >= env::interval) {
+    lastRead = now;
+    reading = {now, dht.readTemperature(), dht.readHumidity()};
+    sampled = true;
+    history.push(reading);
+    announce();
   }
-
-  // 2. Read Buttons
-  if (readButton(btnMode)) {
-    isTempMode = !isTempMode;
-    Serial.println(">> Button: Mode Toggled");
-  }
-  if (readButton(btnLed)) {
-    isThresholdMode = !isThresholdMode;
-    Serial.println(">> Button: LED Mode Toggled");
-  }
-  if (readButton(btnPower)) {
-    isEnergySaving = !isEnergySaving;
-    Serial.print(">> Button: Power Mode is now ");
-    Serial.println(isEnergySaving ? "ENERGY SAVING" : "NORMAL");
-  }
-
-  // 3. System Logic (Only if ON)
-  if (systemOn) {
-    // A. Read Sensor Periodically
-    if (millis() - lastSensorRead > READ_INTERVAL) {
-      float t = dht.readTemperature();
-      float h = dht.readHumidity();
-
-      // Check if reading is valid [cite: 34]
-      if (!isnan(t) && !isnan(h)) {
-        temperature = t;
-        humidity = h;
-      } else {
-        Serial.println("Failed to read from DHT sensor!");
-      }
-      
-      // Print Status periodically
-      printStatus(); 
-      lastSensorRead = millis();
-      
-      // Handle Energy Saving Sleep Logic [cite: 66-67]
-      // If in energy saving mode, sleep after update
-      if (isEnergySaving) {
-         updateBarGraph(); // Update LEDs before sleeping so user sees state
-         delay(100);       // Brief delay to allow LED update
-         enterLightSleep();
-      }
-    }
-
-    // B. Read Potentiometer & Map Threshold [cite: 36-40]
-    int potValue = analogRead(POT_PIN);
-    if (isTempMode) {
-      currentThreshold = map(potValue, 0, 4095, 20, 35); // 20-35 C
-    } else {
-      currentThreshold = map(potValue, 0, 4095, 30, 80); // 30-80 %
-    }
-
-    // C. Update Display
-    updateBarGraph();
-  }
-  
-  // Small delay for stability
-  delay(50); 
+  display();
+  serve();
+  // Keep the display and buttons active for 1.5 seconds before sleep.
+  if (on && eco && sampled && uint32_t(now - lastRead) >= 1500) sleepOnce();
+  delay(10);
 }

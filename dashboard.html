@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Room climate · ESP32</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f4f3;color:#163434;font:15px "Segoe UI",sans-serif}
+main,nav{width:min(1020px,92%);margin:auto}header{background:#102f31;color:#fbffff}
+nav,.row,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+nav{height:70px}nav b{display:flex;gap:12px;align-items:center;font-size:19px;letter-spacing:-.5px}
+#link{border:1px solid #537b78;color:#adf3dc;padding:6px 12px;border-radius:20px;font-size:13px}
+h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-1px}h2{font-size:17px;font-weight:600}
+p,footer,small{color:#4f6c6d;font-size:14px}.title{margin:30px 0 22px}.title p{margin-top:6px}
+.cards{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+article{background:white;border:1px solid #dbe5e2;border-radius:17px;padding:24px;margin-bottom:18px;min-width:0}
+button,select{padding:9px 14px;font:600 14px "Segoe UI",sans-serif;border-radius:8px;cursor:pointer;border:1px solid #ccdcd9;background:white;color:inherit}
+button{background:#086b5c;color:white;border:0;padding:11px 18px}button:disabled{opacity:.5;cursor:default}
+.value{display:flex;align-items:baseline;gap:6px;margin:12px 0;font-size:26px;color:#557374}
+.value b{font:600 54px/1.1 "Segoe UI",sans-serif;color:#102f31;letter-spacing:-2px}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:#bc6128;margin-inline-end:7px}
+.hum{background:#1473b3}#status{background:#dff7ed;color:#006755;border-radius:9px;font-weight:600;padding:11px 14px}
+#status.warn{background:#ffe6db;color:#943510}#chart{display:block;width:100%;margin:10px 0}
+footer{padding:0 2px 24px}#meta{font-weight:600}#preview{font-size:13px;color:#89500a}
+@media(max-width:610px){article{padding:15px}.cards{gap:9px}.value b{font-size:36px}.value{font-size:18px}
+h1{font-size:26px}h2{font-size:15px}.cards article{padding:14px 10px}.cards .row{gap:4px;align-items:flex-start;flex-direction:column}
+small,p,footer{font-size:12px}.dot{margin-inline-end:4px}nav b{font-size:16px}#link{font-size:12px;padding:5px 8px}}
+</style></head>
+<body><header><nav><b><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#a6f1d3"/><path d="M5 17H10L13 9L18 24L22 14L24 17H27" fill="none" stroke="#143738" stroke-width="2.4" stroke-linejoin="round"/></svg>Environment monitor</b><span id="link">Connecting</span></nav></header>
+<main>
+<div class="row title"><div><h1>Room climate</h1><p id="device">ESP32 · Edition 2</p></div><span id="status" role="status">Waiting</span></div>
+<div class="cards">
+<article><div class="row"><h2><span class="dot"></span>Temperature</h2><small id="tLimit"></small></div>
+<div class="value"><b id="temp">—</b>°C</div><p id="tRange"></p></article>
+<article><div class="row"><h2><span class="dot hum"></span>Humidity</h2><small id="hLimit"></small></div>
+<div class="value"><b id="hum">—</b>% RH</div><p id="hRange"></p></article>
+</div>
+<article><div class="row"><h2>Sensor history</h2><select id="range" aria-label="History window"><option value="120">Last 120 samples</option><option value="60">Last 60 samples</option><option value="30">Last 30 samples</option></select></div>
+<svg id="chart" role="img" aria-label="Temperature and humidity by device uptime"></svg>
+<div class="row"><p id="samples">Waiting for measurements</p><button id="save" disabled>↓ Download CSV</button></div></article>
+<footer><span id="meta"></span><span id="preview"></span></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const put=(id,text)=>$(id).textContent=text;
+const demo=location.protocol==='file:';
+let data, connected=false;
+const fmt=v=>v==null?'—':v.toFixed(1);
+function sample(){
+  const history=Array.from({length:120},(_,i)=>[2000*(i+1),+(24+Math.sin(i/14)*1.3+Math.sin(i/4)*.24).toFixed(1),+(55+Math.cos(i/16)*4+Math.sin(i/5)*1.1).toFixed(1)]);
+  return {sensor:'DHT22',values:history.at(-1).slice(1),status:'Normal',limits:[30,70],mode:'Temperature',display:'Threshold',threshold:25,power:'Normal',history};
+}
+function draw(){
+  if(!data)return;
+  const rows=data.history.slice(-Number($('range').value));
+  const w=Math.max(250,$('chart').clientWidth), h=224, pad=36;
+  $('chart').setAttribute('viewBox','0 0 '+w+' '+h);
+  let svg='<g font-family="Segoe UI,sans-serif" font-size="11">';
+  const start=rows[0]?.[0]||0, span=((rows.at(-1)?.[0]-start)>>>0)||1;
+  const x=ms=>pad+((ms-start)>>>0)/span*(w-2*pad);
+  for(let i=0;i<=4;i++){
+    const y=14+44*i;
+    svg+='<path d="M36 '+y+' H'+(w-36)+'" stroke="#dee9e7"/>';
+  }
+  for(const col of [1,2]){
+    const units=col===1?'°C':'%',color=col===1?'#b95822':'#1473b3';
+    const a=rows.map(r=>r[col]).filter(Number.isFinite);
+    const min=Math.min(...a), max=Math.max(...a);
+    put(col===1?'tRange':'hRange',a.length?'Low '+fmt(min)+units+'   ·   High '+fmt(max)+units:'No valid samples');
+    if(!a.length)continue;
+    const base=Math.floor(min)-1,step=Math.max(1,Math.ceil((max+1-base)/4));
+    for(let i=0;i<=4;i++)svg+='<text fill="'+color+'" text-anchor="'+(col===1?'end':'start')+'" x="'+(col===1?30:w-30)+'" y="'+(194-44*i)+'">'+(base+i*step)+units+'</text>';
+    let d='',prev=null,last;
+    for(const r of rows){
+      if(r[col]==null){prev=null;continue}
+      const y=190-(r[col]-base)*44/step;
+      d+=(prev===null||((r[0]-prev)>>>0)>6000?'M':'L')+x(r[0])+' '+y+' ';
+      prev=r[0];last=[x(prev),y];
+    }
+    svg+='<path fill="none" stroke="'+color+'" stroke-width="2.6" stroke-linejoin="round" d="'+d+'"/><circle fill="'+color+'" cx="'+last[0]+'" cy="'+last[1]+'" r="4"/>';
+  }
+  if(rows.length>1)svg+='<text fill="#567" x="36" y="214">'+Math.round(span/1000)+'s earlier</text><text fill="#567" x="'+(w-36)+'" text-anchor="end" y="214">Latest</text>';
+  $('chart').innerHTML=svg+'</g>';
+  put('samples',rows.length+' samples · '+rows.filter(r=>r[1]==null).length+' failed');
+  $('save').disabled=!rows.length;
+}
+function render(){
+  put('link',demo?'Demo data':connected?'Connected':'Disconnected');
+  put('status',connected?data.status:'No current reading');
+  $('status').className=connected&&data.status==='Normal'?'':'warn';
+  put('temp',connected?fmt(data.values[0]):'—');put('hum',connected?fmt(data.values[1]):'—');
+  if(!data)return;
+  put('device','ESP32   /   '+data.sensor+'   /   Edition 2');
+  put('tLimit','Alert ≥ '+data.limits[0]+'°C');put('hLimit','Alert ≥ '+data.limits[1]+'%');
+  put('meta',connected?'LEDs · '+data.mode+' · '+data.display+(data.display==='Threshold'?' '+data.threshold+(data.mode==='Temperature'?'°C':'%'):''):'Last available history');
+  put('preview',demo?'Synthetic preview · No hardware connected':'');
+  draw();
+}
+async function refresh(){
+  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),3500);
+  try{
+    const response=await fetch('/api/status',{cache:'no-store',signal:controller.signal});
+    if(!response.ok)throw Error();
+    data=await response.json();connected=true;
+  }catch{connected=false}
+  clearTimeout(timeout);render();setTimeout(refresh,2000);
+}
+$('save').onclick=()=>{
+  const rows=data.history.slice(-Number($('range').value));
+  const text='uptime_ms,temperature_C,humidity_pct\n'+rows.map(r=>r.join(',')).join('\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'}));a.download=demo?'demo.csv':'climate.csv';a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+$('range').onchange=draw;window.onresize=draw;
+if(demo){data=sample();connected=true;render()}else refresh();
+</script></body></html>
